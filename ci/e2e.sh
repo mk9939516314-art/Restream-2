@@ -24,6 +24,8 @@ adb shell am force-stop $PKG
 # record without going live
 adb shell am start -n $PKG/.E2eActivity --ei long 1280
 sleep 10
+adb shell am start -n $PKG/.E2eActivity --es screen stop
+sleep 4
 adb shell am force-stop $PKG
 adb shell ls -l /sdcard/Android/data/$PKG/files/Movies > out/recordings.txt 2>&1
 mkdir -p rec && adb pull /sdcard/Android/data/$PKG/files/Movies rec/ || true

@@ -73,7 +73,8 @@ class SetupActivity : CaptureActivity() {
         if (!Session.loggedIn(this)) { login(); return }
         val list = dests
         when {
-            error != null -> { col.addView(Ui.text(this, error!!, 13f, Ui.DANGER), Ui.lp(this, 10)); col.addView(Ui.button(this, "Retry", Ui.ROW) { load(); build() }, Ui.lp(this, 10)) }
+            error != null -> { col.addView(Ui.text(this, error!!, 13f, Ui.DANGER), Ui.lp(this, 10)); col.addView(Ui.button(this, "Retry", Ui.ROW) { load(); build() }, Ui.lp(this, 10))
+                col.addView(Ui.button(this, "Log in again", Ui.ROW) { Session.logout(this); error = null; build() }, Ui.lp(this, 10)) }
             list == null -> col.addView(Ui.text(this, "Loading… the server can take a minute to wake up.", 13f, Ui.MUTED), Ui.lp(this, 10))
             else -> {
                 if (list.none { it.id == prefs.getString("destId", null) }) {

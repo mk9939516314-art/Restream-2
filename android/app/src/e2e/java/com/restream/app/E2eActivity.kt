@@ -16,6 +16,7 @@ class E2eActivity : Activity() {
     override fun onCreate(b: Bundle?) {
         super.onCreate(b)
         val screen = intent.getStringExtra("screen")
+        if (screen == "stop") { startService(Intent(this, StreamService::class.java).setAction(StreamService.ACTION_STOP)); finish(); return }
         if (screen != null) {
             Quality.prefs(this).edit().putString("token", "e2e").commit()
             val target = when (screen) { "setup" -> SetupActivity::class.java; "studio" -> StudioActivity::class.java; else -> MainActivity::class.java }

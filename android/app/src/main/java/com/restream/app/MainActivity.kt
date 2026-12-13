@@ -63,8 +63,8 @@ class MainActivity : CaptureActivity() {
             val color = if (k == i) Ui.ACC else Ui.MUTED
             nav.addView(Ui.column(this).apply {
                 gravity = Gravity.CENTER
-                addView(Ui.icon(context, icon, 28, 2, tint = color))
-                addView(Ui.text(context, label, 12f, color, k == i))
+                addView(Ui.icon(context, icon, 28, 2, tint = color), LinearLayout.LayoutParams(dp(28), dp(28)))
+                addView(Ui.text(context, label, 12f, color, k == i).apply { gravity = Gravity.CENTER })
                 setOnClickListener { if (k == 1) startActivity(Intent(context, StudioActivity::class.java)) else show(k) }
             }, LinearLayout.LayoutParams(0, -2, 1f))
         }
