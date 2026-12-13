@@ -17,8 +17,20 @@ adb exec-out screencap -p > out/device.png
 wait $FF
 ffprobe -v error -show_entries stream=codec_name,width,height -show_entries format=duration out/stream.flv > out/probe.txt 2>&1
 ffmpeg -nostdin -y -sseof -2 -i out/stream.flv -frames:v 1 -vf scale=540:-2 out/frame.png >/dev/null 2>&1
-adb shell am start -n $PKG/.MainActivity; sleep 4; adb exec-out screencap -p > out/home.png
-if [ -f ci/tour.sh ]; then bash ci/tour.sh; fi
-adb logcat -d | grep -E "RESTREAM|AndroidRuntime|FATAL|NullPointer|at com\.|Caused by" | head -150 > out/logcat.txt
+# floating controls, opened
+adb shell input tap 120 300; sleep 1; adb exec-out screencap -p > out/panel.png
+adb shell am startservice -n $PKG/.StreamService -a com.restream.app.STOP || true
+adb shell am force-stop $PKG
+# record without going live
+adb shell am start -n $PKG/.E2eActivity --ei long 1280
+sleep 10
+adb shell am force-stop $PKG
+adb shell ls -l /sdcard/Android/data/$PKG/files/Movies > out/recordings.txt 2>&1
+for s in home setup studio videos; do
+  adb shell am force-stop $PKG
+  adb shell am start -n $PKG/.E2eActivity --es screen $s; sleep 5
+  adb exec-out screencap -p > out/$s.png
+done
+adb logcat -d | grep -E " RESTREAM|AndroidRuntime|FATAL|com\.restream|com\.pedro" | head -200 > out/logcat.txt
 rm -f out/stream.flv
 true

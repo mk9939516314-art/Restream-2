@@ -1,6 +1,17 @@
 package com.restream.app
 
 import android.animation.ValueAnimator
+import android.annotation.SuppressLint
+import android.media.AudioAttributes
+import android.media.AudioFormat
+import android.media.AudioPlaybackCaptureConfiguration
+import android.media.AudioRecord
+import android.os.Environment
+import com.pedro.library.base.recording.RecordController
+import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -22,9 +33,6 @@ import android.os.IBinder
 import android.os.Looper
 import android.os.PowerManager
 import android.provider.Settings
-import android.text.Editable
-import android.text.InputType
-import android.text.TextWatcher
 import android.util.DisplayMetrics
 import android.view.Gravity
 import android.view.MotionEvent
@@ -34,7 +42,6 @@ import android.view.animation.DecelerateInterpolator
 import android.view.animation.OvershootInterpolator
 import android.widget.*
 import com.pedro.common.ConnectChecker
-import com.pedro.encoder.input.gl.render.filters.`object`.ImageObjectFilterRender
 import com.pedro.encoder.input.sources.audio.MicrophoneSource
 import com.pedro.encoder.input.sources.video.NoVideoSource
 import com.pedro.library.generic.GenericStream
@@ -56,7 +63,6 @@ class StreamService : Service(), ConnectChecker {
     private var started = false
     private var targetBitrate = 0
     private var lastDropped = 0L
-    private var overlaysVisible = true
     private var streamW = 1280
     private var streamH = 720
     private var micMuted = false
@@ -71,19 +77,22 @@ class StreamService : Service(), ConnectChecker {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_STOP -> { stopAll(); return START_NOT_STICKY }
-            ACTION_OVERLAYS -> { Scene.load(this); applyOverlays(); return START_NOT_STICKY }
-            ACTION_PANEL -> { if (started) showPanel(); return START_NOT_STICKY }
+            ACTION_PANEL -> { if (started) showPanel() else stopSelf(); return START_NOT_STICKY }
         }
         if (started) return START_NOT_STICKY
         val url = intent?.getStringExtra("url")
         val data = intent?.getParcelableExtra<Intent>("data")
         val code = intent?.getIntExtra("code", 0) ?: 0
-        if (intent == null || url == null || data == null) { stopAll(); return START_NOT_STICKY }
-        started = true
-        startForegroundCompat()
+        if (intent == null || data == null) { stopSelf(); return START_NOT_STICKY }
+        started = true; stopping = false; running = true; lastDropped = 0L
+        prefs.edit().remove("lastError").putString("info", "").apply()
+        stage = "foreground service"
         setStatus("Connecting…")
-        try { startPipeline(intent, url, code, data) }
-        catch (e: Exception) { android.util.Log.e("RESTREAM", "start failed", e); setStatus("Error: ${e.message ?: e.javaClass.simpleName}"); stopAll() }
+        try { startForegroundCompat(); startPipeline(intent, url, code, data) }
+        catch (e: Throwable) {
+            CrashLog.save(this, stage, e)
+            setStatus("Error at $stage: ${e.message ?: e.javaClass.simpleName}"); stopAll()
+        }
         return START_NOT_STICKY
     }
 
@@ -91,67 +100,81 @@ class StreamService : Service(), ConnectChecker {
         long >= 3840 -> 20_000_000; long >= 2560 -> 12_000_000; long >= 1920 -> 6_000_000
         long >= 1280 -> 3_000_000; else -> 1_200_000 }
 
-    private fun startPipeline(i: Intent, url: String, code: Int, data: Intent) {
-        val long = i.getIntExtra("long", 1280)
+    private var stage = "start"
+    private var recordFile: File? = null
+
+    private fun startPipeline(i: Intent, url: String?, code: Int, data: Intent) {
+        val long = i.getIntExtra("long", 1920)
         val fps = i.getIntExtra("fps", 30)
-        val bitrate = i.getIntExtra("bitrate", 3_000_000)
+        val bitrate = i.getIntExtra("bitrate", 6_000_000)
         val aspect = i.getStringExtra("aspect") ?: "9:16"
         val kf = i.getIntExtra("kf", 2)
-        val audioMode = i.getStringExtra("audio") ?: "mix"
-        abr = i.getBooleanExtra("abr", true)
+        var audioMode = i.getStringExtra("audio") ?: "mix"
+        abr = i.getBooleanExtra("abr", true) && url != null
 
-        val dm = DisplayMetrics()
-        @Suppress("DEPRECATION")
-        (getSystemService(Context.WINDOW_SERVICE) as WindowManager).defaultDisplay.getRealMetrics(dm)
         val portrait = aspect == "9:16" || aspect == "4:5"
         val ratioA = when (aspect) { "1:1" -> 1; "4:5" -> 5; else -> 16 }
         val ratioB = when (aspect) { "1:1" -> 1; "4:5" -> 4; else -> 9 }
         fun hFor(w: Int) = ((w * ratioB / ratioA) / 2) * 2
 
-        val mp = (getSystemService(MEDIA_PROJECTION_SERVICE) as MediaProjectionManager).getMediaProjection(code, data)
+        stage = "screen permission"
+        val mp = checkNotNull((getSystemService(MEDIA_PROJECTION_SERVICE) as MediaProjectionManager).getMediaProjection(code, data)) {
+            "Android did not grant screen capture. Please try again." }
         projection = mp
+        stage = "create streamer"
         val s = GenericStream(baseContext, this, NoVideoSource(), MicrophoneSource())
         s.getGlInterface().setForceRender(true, 30)
         stream = s
 
         // Quality ladder: requested profile first, then step down so low-end phones still go live.
+        stage = "video encoder"
         val ladder = mutableListOf(Triple(long, fps, bitrate))
         if (fps > 30) ladder.add(Triple(long, 30, (bitrate * 0.7).toInt()))
-        for (l in listOf(3840, 2560, 1920, 1280, 854)) if (l < long) ladder.add(Triple(l, 30, bitrateFor(l)))
+        for (l in listOf(2560, 1920, 1280, 854)) if (l < long) ladder.add(Triple(l, 30, bitrateFor(l)))
         var ok = false
         var used = ladder[0]
         for (cand in ladder) {
             val w = cand.first; val h = hFor(w)
             ok = try { s.prepareVideo(w, h, cand.third, fps = cand.second, iFrameInterval = kf, rotation = if (portrait) 90 else 0) }
-            catch (_: IllegalArgumentException) { false }
+            catch (e: Exception) { CrashLog.save(this, "encoder ${w}x$h", e); false }
             if (ok) { used = cand; break }
         }
-        if (!ok) throw IllegalStateException("This device cannot encode the selected quality")
+        check(ok) { "This phone cannot encode the selected quality" }
         targetBitrate = used.third
         val shortSide = hFor(used.first)
         streamW = if (portrait) shortSide else used.first
         streamH = if (portrait) used.first else shortSide
         s.getGlInterface().setCameraOrientation(0)
 
-        if (!s.prepareAudio(48000, true, 160_000, echoCanceler = false, noiseSuppressor = false))
-            throw IllegalStateException("Audio encoder not supported")
+        stage = "audio encoder"
+        check(s.prepareAudio(48000, true, 160_000, echoCanceler = false, noiseSuppressor = false)) { "Audio encoder not supported" }
 
+        stage = "video source"
+        Scene.hideScreen = false
         Scene.load(this)
-        s.changeVideoSource(SceneSource(applicationContext, mp, object : MediaProjection.Callback() {
+        s.changeVideoSource(Compositor(applicationContext, mp, object : MediaProjection.Callback() {
             override fun onStop() { main.post { stopAll() } }
         }))
-        if (Build.VERSION.SDK_INT >= 29) {
-            val m = ProMixSource(mp)
-            mix = m
-            when (audioMode) {
-                "game" -> { m.micGain = 0f; m.gameGain = 1f }
-                "mic" -> { m.micGain = 1.5f; m.gameGain = 0f }
-                "off" -> { m.micGain = 0f; m.gameGain = 0f }
-                else -> { m.micGain = 1.5f; m.gameGain = 1f }
+
+        stage = "audio source"
+        if (Build.VERSION.SDK_INT >= 29 && audioMode != "mic") {
+            if (gameAudioWorks(mp)) {
+                val m = ProMixSource(mp)
+                mix = m
+                when (audioMode) {
+                    "game" -> { m.micGain = 0f; m.gameGain = 1f }
+                    "off" -> { m.micGain = 0f; m.gameGain = 0f }
+                    else -> { m.micGain = 1.5f; m.gameGain = 1f }
+                }
+                micGainSaved = if (m.micGain > 0f) m.micGain else 1.5f
+                s.changeAudioSource(m)
+            } else {
+                Toast.makeText(this, "This phone blocks game sound capture. Using mic only.", Toast.LENGTH_LONG).show()
+                audioMode = "mic"
             }
-            micGainSaved = if (m.micGain > 0f) m.micGain else 1.5f
-            s.changeAudioSource(m)
         }
+        micMuted = false
+        if (audioMode == "off") (s.audioSource as? MicrophoneSource)?.mute()
         prefs.edit().putString("info", "${streamW}x$streamH ${used.second}fps ${used.third / 1000} kbps").apply()
 
         if (abr) {
@@ -160,38 +183,63 @@ class StreamService : Service(), ConnectChecker {
             })
             a.setMaxBitrate(used.third); adapter = a
         }
-        s.getStreamClient().setReTries(20)
         wake = (getSystemService(POWER_SERVICE) as PowerManager).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "restream:live").apply { acquire() }
-        s.startStream(url)
-        applyOverlays()
+        if (url != null) {
+            stage = "connect"
+            s.getStreamClient().setReTries(20)
+            s.startStream(url)
+        } else {
+            stage = "record"
+            toggleRecord()
+            check(recordFile != null) { "Could not start recording" }
+            prefs.edit().putLong("since", System.currentTimeMillis()).apply(); setStatus("RECORDING")
+        }
+        stage = "floating controls"
         showPanel()
+        stage = "running"
         main.post(tick)
     }
 
-    // ---------------- overlays rendered into the stream ----------------
-    private fun applyOverlays() {
+    /** Some phones refuse playback capture; probe it first so it can never break the stream. */
+    @SuppressLint("MissingPermission")
+    private fun gameAudioWorks(mp: MediaProjection): Boolean {
+        if (Build.VERSION.SDK_INT < 29) return false
+        return try {
+            val config = AudioPlaybackCaptureConfiguration.Builder(mp).addMatchingUsage(AudioAttributes.USAGE_MEDIA)
+                .addMatchingUsage(AudioAttributes.USAGE_GAME).build()
+            val format = AudioFormat.Builder().setEncoding(AudioFormat.ENCODING_PCM_16BIT).setSampleRate(48000)
+                .setChannelMask(AudioFormat.CHANNEL_IN_STEREO).build()
+            val record = AudioRecord.Builder().setAudioFormat(format).setAudioPlaybackCaptureConfig(config).build()
+            val good = record.state == AudioRecord.STATE_INITIALIZED
+            record.release()
+            good
+        } catch (e: Exception) { CrashLog.save(this, "game audio", e); false }
+    }
+
+    private fun toggleRecord() {
         val s = stream ?: return
         try {
-            s.getGlInterface().clearFilters()
-            if (!overlaysVisible) return
-            for (o in OverlayStore.load(this)) {
-                if (!o.enabled) continue
-                val bmp = OverlayRenderer.render(this, o) ?: continue
-                val f = ImageObjectFilterRender()
-                s.getGlInterface().addFilter(f)
-                f.setImage(bmp)
-                val sx = o.size.coerceIn(3f, 100f)
-                val sy = (sx * streamW * bmp.height / (bmp.width.toFloat() * streamH)).coerceAtMost(100f)
-                f.setScale(sx, sy)
-                f.setPosition(o.x.coerceIn(0f, (100f - sx).coerceAtLeast(0f)), o.y.coerceIn(0f, (100f - sy).coerceAtLeast(0f)))
+            if (s.isRecording) { s.stopRecord(); finishRecord() }
+            else {
+                val dir = getExternalFilesDir(Environment.DIRECTORY_MOVIES) ?: filesDir
+                val f = File(dir, "RESTREAM_" + SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date()) + ".mp4")
+                s.startRecord(f.absolutePath, object : RecordController.Listener {
+                    override fun onStatusChange(status: RecordController.Status) {}
+                })
+                recordFile = f
+                Toast.makeText(this, "Recording started", Toast.LENGTH_SHORT).show()
             }
-        } catch (_: Exception) {}
+        } catch (e: Exception) { CrashLog.save(this, "record", e); Toast.makeText(this, "Recording failed: ${e.message}", Toast.LENGTH_LONG).show() }
+    }
+    private fun finishRecord() {
+        if (recordFile != null) Toast.makeText(this, "Saved in My Videos", Toast.LENGTH_SHORT).show()
+        recordFile = null
     }
 
     // ---------------- compact floating control bar ----------------
-    private val INK = Color.parseColor("#EB0E1117")
+    private val INK = Color.parseColor("#F0141924")
     private val LINE = Color.parseColor("#2A3140")
-    private val ACC = Color.parseColor("#FF5A36")
+    private val ACC = Color.parseColor("#7C6CF2")
     private val MUTED = Color.parseColor("#8B95A7")
     private val GOOD = Color.parseColor("#2ECC71")
     private var wmRoot: LinearLayout? = null
@@ -226,8 +274,9 @@ class StreamService : Service(), ConnectChecker {
         setImageResource(res); setColorFilter(Color.WHITE); setPadding(dp(11), dp(11), dp(11), dp(11))
         background = GradientDrawable().apply { shape = GradientDrawable.OVAL; setColor(bg) }
         setOnClickListener { onClick(this) }; pressFx()
-        layoutParams = LinearLayout.LayoutParams(dp(44), dp(44)).apply { marginEnd = dp(8) }
+        layoutParams = LinearLayout.LayoutParams(dp(44), dp(44)).apply { marginEnd = dp(6) }
     }
+    private fun oval(c: Int) = GradientDrawable().apply { shape = GradientDrawable.OVAL; setColor(c) }
     private fun slider(label: String, iconRes: Int, start: Int, max: Int, onChange: (Int) -> Unit): LinearLayout =
         LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -246,12 +295,6 @@ class StreamService : Service(), ConnectChecker {
                 }, LinearLayout.LayoutParams(0, -2, 1f).apply { marginStart = dp(8) })
             })
         }
-
-    private fun setFocusable(on: Boolean) {
-        val lp = wmLp ?: return; val r = wmRoot ?: return
-        lp.flags = if (on) 0 else WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
-        try { (getSystemService(WINDOW_SERVICE) as WindowManager).updateViewLayout(r, lp) } catch (_: Exception) {}
-    }
 
     private fun showPanel() {
         if (!Settings.canDrawOverlays(this)) return
@@ -280,53 +323,55 @@ class StreamService : Service(), ConnectChecker {
         head.addView(View(this).apply { background = roundBg(Color.parseColor("#FF4D4D"), 6) }, LinearLayout.LayoutParams(dp(8), dp(8)).apply { marginEnd = dp(6) })
         cardTime = TextView(this).apply { text = "00:00"; setTextColor(Color.WHITE); textSize = 15f; setTypeface(typeface, Typeface.BOLD) }
         head.addView(cardTime)
-        head.addView(ImageView(this).apply { setImageResource(R.drawable.ic_person); setColorFilter(Color.WHITE) }, LinearLayout.LayoutParams(dp(16), dp(16)).apply { marginStart = dp(12) })
-        head.addView(TextView(this).apply { text = "0"; setTextColor(Color.WHITE); textSize = 14f }, LinearLayout.LayoutParams(-2, -2).apply { marginStart = dp(4) })
         signalIv = ImageView(this).apply { setImageResource(R.drawable.ic_signal); setColorFilter(GOOD) }
         head.addView(signalIv, LinearLayout.LayoutParams(dp(15), dp(15)).apply { marginStart = dp(12) })
         kbpsTv = TextView(this).apply { text = "0 kbps"; setTextColor(Color.WHITE); textSize = 14f }
         head.addView(kbpsTv, LinearLayout.LayoutParams(-2, -2).apply { marginStart = dp(4) })
         head.addView(View(this), LinearLayout.LayoutParams(0, 1, 1f))
-        head.addView(small(R.drawable.ic_grid) { actionsRow?.let { it.visibility = if (it.visibility == View.VISIBLE) View.GONE else View.VISIBLE } })
         head.addView(small(R.drawable.ic_minus) { collapse() })
-        head.addView(small(R.drawable.ic_close) { closePanel() })
         c.addView(head)
 
-        val pages = listOf(buildMixerPage(), buildChatPage(), buildScenePage(), buildTextPage())
+        val pages = listOf(buildMixerPage(), buildLayoutPage())
         val box = FrameLayout(this).apply { visibility = View.GONE }
         pages.forEach { it.visibility = View.GONE; box.addView(it) }
         contentBox = box
         fun openPage(i: Int) {
-            if (currentPage == i) { currentPage = -1; box.visibility = View.GONE; setFocusable(false); return }
+            if (currentPage == i) { currentPage = -1; box.visibility = View.GONE; return }
             currentPage = i
             box.visibility = View.VISIBLE
             pages.forEachIndexed { k, p -> p.visibility = if (k == i) View.VISIBLE else View.GONE }
             pages[i].alpha = 0f; pages[i].animate().alpha(1f).setDuration(160).start()
         }
         val actions = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
-        actions.addView(circle(R.drawable.ic_stop, Color.parseColor("#FF2D55")) { v ->
+        val grey = Color.parseColor("#2C3444")
+        actions.addView(circle(R.drawable.ic_mic, grey) { v ->
+            micMuted = !micMuted
+            val m = mix
+            if (m != null) m.micGain = if (micMuted) 0f else micGainSaved
+            else (stream?.audioSource as? MicrophoneSource)?.let { if (micMuted) it.mute() else it.unMute() }
+            v.setImageResource(if (micMuted) R.drawable.ic_mic_off else R.drawable.ic_mic)
+            v.alpha = if (micMuted) 0.6f else 1f })
+        actions.addView(circle(R.drawable.ic_eye, grey) { v ->
+            Scene.hideScreen = !Scene.hideScreen; Scene.onChange?.invoke(); v.alpha = if (Scene.hideScreen) 0.45f else 1f
+            Toast.makeText(this, if (Scene.hideScreen) "Screen hidden from viewers" else "Screen visible", Toast.LENGTH_SHORT).show() })
+        actions.addView(circle(R.drawable.ic_play, grey) { v -> toggleRecord(); v.background = oval(if (recordFile != null) ACC else grey) })
+        actions.addView(circle(R.drawable.ic_tune, grey) { openPage(0) })
+        actions.addView(circle(R.drawable.ic_layers, grey) { openPage(1) })
+        actions.addView(circle(R.drawable.ic_stop, Color.parseColor("#E5484D")) { v ->
             if (!stopArmed) { stopArmed = true; v.animate().scaleX(1.15f).scaleY(1.15f).setDuration(120).start()
-                Toast.makeText(this, "Tap again to stop the stream", Toast.LENGTH_SHORT).show()
+                Toast.makeText(this, "Tap again to stop", Toast.LENGTH_SHORT).show()
                 main.postDelayed({ stopArmed = false; v.animate().scaleX(1f).scaleY(1f).setDuration(120).start() }, 3000) }
             else stopAll()
         })
-        val grey = Color.parseColor("#3A3A3C")
-        actions.addView(circle(R.drawable.ic_chat, grey) { openPage(1) })
-        actions.addView(circle(R.drawable.ic_tune, grey) { openPage(0) })
-        actions.addView(circle(R.drawable.ic_zoom, grey) { openPage(2) })
-        actions.addView(circle(R.drawable.ic_text, grey) { openPage(3) })
-        actions.addView(circle(R.drawable.ic_eye, grey) { v ->
-            overlaysVisible = !overlaysVisible; applyOverlays(); v.alpha = if (overlaysVisible) 1f else 0.45f })
-        actionsRow = actions
         c.addView(actions, LinearLayout.LayoutParams(-2, -2).apply { topMargin = dp(10) })
         c.addView(box, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(10) })
         card = c
 
-        root.addView(b); root.addView(c, LinearLayout.LayoutParams(dp(330), -2).apply { topMargin = dp(6) })
+        root.addView(b); root.addView(c, LinearLayout.LayoutParams(dp(322), -2).apply { topMargin = dp(6) })
         val type = if (Build.VERSION.SDK_INT >= 26) WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
         else @Suppress("DEPRECATION") WindowManager.LayoutParams.TYPE_PHONE
         val lp = WindowManager.LayoutParams(-2, -2, type, WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE, PixelFormat.TRANSLUCENT)
-            .apply { gravity = Gravity.TOP or Gravity.START; x = dp(10); y = dp(40); softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_PAN }
+            .apply { gravity = Gravity.TOP or Gravity.START; x = dp(10); y = dp(40) }
         var sx = 0; var sy = 0; var tx = 0f; var ty = 0f; var moved = false
         val drag = View.OnTouchListener { v, e ->
             when (e.action) {
@@ -354,7 +399,6 @@ class StreamService : Service(), ConnectChecker {
     }
     private fun collapse() {
         val c = card ?: return
-        setFocusable(false)
         c.animate().alpha(0f).scaleX(0.92f).scaleY(0.92f).setDuration(150).withEndAction { c.visibility = View.GONE; bubble?.visibility = View.VISIBLE }.start()
     }
     private fun closePanel() {
@@ -376,60 +420,14 @@ class StreamService : Service(), ConnectChecker {
             LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(10) })
     }
 
-    private fun buildChatPage(): View = TextView(this).apply {
-        text = "No channel available\nto display chat."; setTextColor(MUTED); textSize = 14f; gravity = Gravity.CENTER
-        setPadding(0, dp(28), 0, dp(28))
-    }
-
-    private fun buildScenePage(): View = LinearLayout(this).apply {
+    private fun buildLayoutPage(): View = LinearLayout(this).apply {
         orientation = LinearLayout.VERTICAL
-        fun pb(t: String, f: () -> Unit) = TextView(context).apply { text = t; setTextColor(Color.WHITE); textSize = 12f; gravity = Gravity.CENTER
-            setTypeface(typeface, Typeface.BOLD); background = roundBg(LINE, 12); setPadding(0, dp(10), 0, dp(10)); pressFx(); setOnClickListener { f() } }
-        val zoomS = slider("Zoom into screen", R.drawable.ic_zoom, ((Scene.zoom - 1f) / 3f * 100).toInt().coerceIn(0, 100), 100) { p -> Scene.set(z = 1f + 3f * p / 100f); Scene.save(this@StreamService) }
-        val xS = slider("Move left / right", R.drawable.ic_expand, (Scene.cx * 100).toInt(), 100) { p -> Scene.set(x = p / 100f); Scene.save(this@StreamService) }
-        val yS = slider("Move up / down", R.drawable.ic_expand, (Scene.cy * 100).toInt(), 100) { p -> Scene.set(y = p / 100f); Scene.save(this@StreamService) }
-        val row = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL }
-        row.addView(pb("Fit screen") { Scene.mode = "fit"; Scene.zoom = 1f; Scene.cx = 0.5f; Scene.cy = 0.5f; Scene.save(this@StreamService); Scene.onChange?.invoke() }, LinearLayout.LayoutParams(0, -2, 1f))
-        row.addView(pb("Fill frame") { Scene.mode = "fill"; Scene.zoom = 1f; Scene.cx = 0.5f; Scene.cy = 0.5f; Scene.save(this@StreamService); Scene.onChange?.invoke() }, LinearLayout.LayoutParams(0, -2, 1f).apply { marginStart = dp(8) })
-        addView(row); addView(zoomS, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(12) })
-        addView(xS, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(10) })
-        addView(yS, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(10) })
-        addView(TextView(context).apply { text = "To move and resize the screen box freely, open Studio in the app."; setTextColor(MUTED); textSize = 11f },
-            LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(10) })
-    }
-
-    private fun buildTextPage(): View = LinearLayout(this).apply {
-        orientation = LinearLayout.VERTICAL
-        val list = OverlayStore.load(this@StreamService)
-        if (list.isEmpty()) addView(TextView(context).apply { text = "No sources yet. Add text, links, QR codes and pictures in Studio."; setTextColor(MUTED); textSize = 12f })
-        var pending: Runnable? = null
-        list.forEachIndexed { i, o ->
-            val row = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
-            row.addView(TextView(context).apply { text = when (o.type) { "text" -> "Text"; "url" -> "Link"; "subs" -> "Subs"; "qr" -> "QR"; else -> "Pic" }
-                setTextColor(MUTED); textSize = 11f }, LinearLayout.LayoutParams(dp(36), -2))
-            if (o.type != "image") {
-                row.addView(EditText(context).apply {
-                    setText(o.text); setSingleLine(); setTextColor(Color.WHITE); setHintTextColor(MUTED); textSize = 13f
-                    inputType = InputType.TYPE_CLASS_TEXT; background = roundBg(Color.parseColor("#12161D"), 10, LINE)
-                    setPadding(dp(10), dp(8), dp(10), dp(8))
-                    setOnTouchListener { v, e -> if (e.action == MotionEvent.ACTION_DOWN) { setFocusable(true); v.requestFocus() }; false }
-                    addTextChangedListener(object : TextWatcher {
-                        override fun afterTextChanged(s: Editable?) {
-                            o.text = s.toString(); pending?.let { main.removeCallbacks(it) }
-                            pending = Runnable { OverlayStore.save(this@StreamService, list); applyOverlays() }
-                            main.postDelayed(pending!!, 500)
-                        }
-                        override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
-                        override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
-                    })
-                }, LinearLayout.LayoutParams(0, -2, 1f))
-            } else row.addView(View(context), LinearLayout.LayoutParams(0, 1, 1f))
-            row.addView(Switch(context).apply {
-                isChecked = o.enabled; thumbTintList = ColorStateList.valueOf(Color.WHITE); trackTintList = ColorStateList.valueOf(if (o.enabled) ACC else LINE)
-                setOnCheckedChangeListener { v, c -> o.enabled = c; (v as Switch).trackTintList = ColorStateList.valueOf(if (c) ACC else LINE)
-                    OverlayStore.save(this@StreamService, list); applyOverlays() }
-            }, LinearLayout.LayoutParams(-2, -2).apply { marginStart = dp(6) })
-            addView(row, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(if (i == 0) 0 else 8) })
+        Scene.presets.forEachIndexed { i, name ->
+            addView(TextView(context).apply {
+                text = name; setTextColor(Color.WHITE); textSize = 14f; gravity = Gravity.CENTER
+                setTypeface(typeface, Typeface.BOLD); background = roundBg(LINE, 12); setPadding(0, dp(11), 0, dp(11))
+                setOnClickListener { val list = Scene.load(this@StreamService); Scene.preset(list, i); Scene.save(this@StreamService, list) }
+            }, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(6) })
         }
     }
 
@@ -438,7 +436,7 @@ class StreamService : Service(), ConnectChecker {
         override fun run() {
             if (stopping) return
             val since = prefs.getLong("since", 0L)
-            val live = prefs.getString("status", "") == "LIVE"
+            val live = prefs.getString("status", "").let { it == "LIVE" || it == "RECORDING" }
             val timeText = if (live && since > 0) {
                 val sec = (System.currentTimeMillis() - since) / 1000
                 if (sec >= 3600) String.format("%d:%02d:%02d", sec / 3600, (sec / 60) % 60, sec % 60) else String.format("%02d:%02d", sec / 60, sec % 60)
@@ -465,7 +463,7 @@ class StreamService : Service(), ConnectChecker {
         fun pi(a: String, code: Int) = PendingIntent.getService(this, code,
             Intent(this, StreamService::class.java).setAction(a), PendingIntent.FLAG_IMMUTABLE)
         val b = if (Build.VERSION.SDK_INT >= 26) Notification.Builder(this, "live") else Notification.Builder(this)
-        val n = b.setContentTitle("RESTREAM is live").setContentText("Controls opens the floating bar")
+        val n = b.setContentTitle("RESTREAM is running").setContentText("Controls opens the floating bar")
             .setSmallIcon(android.R.drawable.presence_video_online)
             .addAction(Notification.Action.Builder(null, "Controls", pi(ACTION_PANEL, 2)).build())
             .addAction(Notification.Action.Builder(null, "Stop", pi(ACTION_STOP, 1)).build())
@@ -480,9 +478,12 @@ class StreamService : Service(), ConnectChecker {
     private fun stopAll() {
         if (stopping) return
         stopping = true
+        started = false; running = false
+        try { stream?.let { if (it.isRecording) { it.stopRecord(); finishRecord() } } } catch (_: Exception) {}
         try { stream?.let { if (it.isStreaming) it.stopStream() } } catch (_: Exception) {}
         try { stream?.release() } catch (_: Exception) {}
-        stream = null; mix = null
+        stream = null; mix = null; adapter = null
+        Scene.hideScreen = false
         try { projection?.stop() } catch (_: Exception) {}
         projection = null
         try { wake?.let { if (it.isHeld) it.release() } } catch (_: Exception) {}
@@ -504,19 +505,19 @@ class StreamService : Service(), ConnectChecker {
     override fun onConnectionFailed(reason: String) {
         val client = stream?.getStreamClient()
         if (client != null && !stopping && client.reTry(4000, reason)) { setStatus("Reconnecting…"); return }
-        setStatus("Error: $reason"); stopAll()
+        main.post { setStatus("Error: $reason"); stopAll() }
     }
     override fun onNewBitrate(bitrate: Long) {
         prefs.edit().putLong("bitrate", bitrate).apply()
         if (abr) try { adapter?.adaptBitrate(bitrate, stream?.getStreamClient()?.hasCongestion() ?: false) } catch (_: Exception) {}
     }
     override fun onDisconnect() { if (!stopping) setStatus("Offline") }
-    override fun onAuthError() { setStatus("Error: stream key rejected"); stopAll() }
+    override fun onAuthError() { main.post { setStatus("Error: stream key rejected"); stopAll() } }
     override fun onAuthSuccess() {}
 
     companion object {
         const val ACTION_STOP = "com.restream.app.STOP"
-        const val ACTION_OVERLAYS = "com.restream.app.OVERLAYS"
+        @Volatile var running = false
         const val ACTION_PANEL = "com.restream.app.PANEL"
     }
 }

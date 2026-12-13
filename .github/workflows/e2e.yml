@@ -25,20 +25,27 @@ jobs:
         run: |
           set -o pipefail
           gradle assembleDebug --no-daemon --stacktrace 2>&1 | tee ../build.log
+          cp app/build/outputs/apk/debug/app-debug.apk ../RESTREAM.apk
+          gradle assembleDebug -Pe2e --no-daemon --stacktrace 2>&1 | tee -a ../build.log
       - name: Stream test
         if: steps.build.outcome == 'success'
         uses: reactivecircus/android-emulator-runner@v2
         with:
-          api-level: 34
+          api-level: 35
+          target: google_apis
           arch: x86_64
           profile: pixel_6
           emulator-options: -no-window -gpu swiftshader_indirect -no-boot-anim -camera-back none
           script: bash ci/e2e.sh
+      - name: Upload app
+        if: steps.build.outcome == 'success'
+        uses: actions/upload-artifact@v4
+        with: { name: restream-apk, path: RESTREAM.apk }
       - name: Publish evidence
         if: always()
         run: |
           mkdir -p out
           grep -E "^e: |error:|What went wrong|Could not|Caused by" -A3 build.log | head -80 > out/build-errors.txt || true
-          cp android/app/build/outputs/apk/debug/app-debug.apk out/size.apk 2>/dev/null && ls -l out/size.apk > out/apk-size.txt; rm -f out/size.apk
+          ls -l RESTREAM.apk > out/apk-size.txt || true
           cd out && git init -q && git add . && git -c user.name=ci -c user.email=ci@local commit -qm "e2e ${GITHUB_SHA::7}"
           git push -qf "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}" HEAD:refs/heads/ci-results

@@ -11,7 +11,7 @@ android {
         minSdk = 24
         targetSdk = 35
         versionCode = (project.findProperty("vcode") as String?)?.toInt() ?: 1
-        versionName = "1.0." + ((project.findProperty("vcode") as String?) ?: "1")
+        versionName = "2.0." + ((project.findProperty("vcode") as String?) ?: "1")
     }
     signingConfigs {
         if (ksPath != null) create("release") {
@@ -20,6 +20,10 @@ android {
             keyAlias = System.getenv("KEY_ALIAS")
             keyPassword = System.getenv("KEY_PASSWORD")
         }
+    }
+    // The test entry point is compiled in only for the CI emulator run.
+    if (project.hasProperty("e2e")) sourceSets.getByName("debug") {
+        java.srcDir("src/e2e/java"); manifest.srcFile("src/e2e/AndroidManifest.xml")
     }
     buildTypes {
         release {
