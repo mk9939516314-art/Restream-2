@@ -1,0 +1,13 @@
+total 1008
+-rw-rw---- 1 u0_a209 ext_data_rw 1023207 2026-12-13 06:55 RESTREAM_20261213_065548.mp4
+[STREAM]
+codec_name=h264
+width=720
+height=1280
+[/STREAM]
+[STREAM]
+codec_name=aac
+[/STREAM]
+[FORMAT]
+duration=14.879208
+[/FORMAT]

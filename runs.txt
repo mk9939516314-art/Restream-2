@@ -1,0 +1,4 @@
+run 1: video frames = 348
+run 2: video frames = 426
+run 3: video frames = 433
+run 4: video frames = 440
