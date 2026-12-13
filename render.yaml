@@ -1,0 +1,27 @@
+# One-click Render Blueprint: creates the API service + PostgreSQL database.
+databases:
+  - name: restream-db
+    plan: free
+    databaseName: restream
+    user: restream
+
+services:
+  - type: web
+    name: restream-api
+    runtime: node
+    plan: free
+    rootDir: backend
+    buildCommand: npm install
+    startCommand: node src/server.js
+    healthCheckPath: /health
+    envVars:
+      - key: DATABASE_URL
+        fromDatabase:
+          name: restream-db
+          property: connectionString
+      - key: JWT_SECRET
+        generateValue: true
+      - key: ENCRYPTION_KEY
+        generateValue: true
+      - key: NODE_VERSION
+        value: 20
