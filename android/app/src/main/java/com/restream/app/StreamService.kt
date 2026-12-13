@@ -83,7 +83,7 @@ class StreamService : Service(), ConnectChecker {
         startForegroundCompat()
         setStatus("Connecting…")
         try { startPipeline(intent, url, code, data) }
-        catch (e: Exception) { setStatus("Error: ${e.message ?: e.javaClass.simpleName}"); stopAll() }
+        catch (e: Exception) { android.util.Log.e("RESTREAM", "start failed", e); setStatus("Error: ${e.message ?: e.javaClass.simpleName}"); stopAll() }
         return START_NOT_STICKY
     }
 
