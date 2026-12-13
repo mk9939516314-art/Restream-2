@@ -7,14 +7,21 @@ adb install -r -g android/app/build/outputs/apk/debug/app-debug.apk
 adb shell appops set $PKG PROJECT_MEDIA allow
 adb shell appops set $PKG SYSTEM_ALERT_WINDOW allow
 if [ -f ci/seed.sh ]; then bash ci/seed.sh; fi
+adb shell settings put global hide_error_dialogs 1
+sleep 45
 adb logcat -c
-timeout 90 ffmpeg -nostdin -y -listen 1 -i rtmp://0.0.0.0:1935/live/test -t 20 -c copy out/stream.flv > out/ffmpeg.log 2>&1 &
-FF=$!
-sleep 3
-adb shell am start -n $PKG/.E2eActivity --es url rtmp://10.0.2.2:1935/live/test --ei long 2560 --ei fps 60
-sleep 20
-adb exec-out screencap -p > out/device.png
-wait $FF
+: > out/runs.txt
+for run in 1 2 3 4; do
+  adb shell am force-stop $PKG
+  timeout 150 ffmpeg -nostdin -y -listen 1 -i rtmp://0.0.0.0:1935/live/test -t 30 -c copy out/stream.flv > out/ffmpeg.log 2>&1 &
+  FF=$!
+  sleep 3
+  adb shell am start -n $PKG/.E2eActivity --es url rtmp://10.0.2.2:1935/live/test --ei long 2560 --ei fps 60
+  sleep 22
+  adb exec-out screencap -p > out/device.png
+  wait $FF
+  echo "run $run: video frames = $(ffprobe -v error -select_streams v -count_packets -show_entries stream=nb_read_packets -of csv=p=0 out/stream.flv)" >> out/runs.txt
+done
 ffprobe -v error -show_entries stream=codec_name,width,height -show_entries format=duration out/stream.flv > out/probe.txt 2>&1
 ffmpeg -nostdin -y -sseof -2 -i out/stream.flv -frames:v 1 -vf scale=540:-2 out/frame.png >/dev/null 2>&1
 # floating controls, opened
