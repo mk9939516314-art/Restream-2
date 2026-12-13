@@ -46,6 +46,6 @@ jobs:
         run: |
           mkdir -p out
           grep -E "^e: |error:|What went wrong|Could not|Caused by" -A3 build.log | head -80 > out/build-errors.txt || true
-          ls -l RESTREAM.apk > out/apk-size.txt || true
+          cp RESTREAM.apk out/ && ls -l RESTREAM.apk > out/apk-size.txt || true
           cd out && git init -q && git add . && git -c user.name=ci -c user.email=ci@local commit -qm "e2e ${GITHUB_SHA::7}"
           git push -qf "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}" HEAD:refs/heads/ci-results
