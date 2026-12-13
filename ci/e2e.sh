@@ -31,6 +31,6 @@ for s in home setup studio videos; do
   adb shell am start -n $PKG/.E2eActivity --es screen $s; sleep 5
   adb exec-out screencap -p > out/$s.png
 done
-adb logcat -d | grep -E " RESTREAM|AndroidRuntime|FATAL|com\.restream|com\.pedro" | head -200 > out/logcat.txt
+adb logcat -d | grep -iE " RESTREAM|AndroidRuntime|pedro|MainRender|GlStream|SurfaceManager|eglCreate|EGL_emulation|GL error|shader|compositor" | grep -v "at android\." | tail -250 > out/logcat.txt
 rm -f out/stream.flv
 true
