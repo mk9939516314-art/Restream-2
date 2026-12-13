@@ -26,6 +26,8 @@ adb shell am start -n $PKG/.E2eActivity --ei long 1280
 sleep 10
 adb shell am force-stop $PKG
 adb shell ls -l /sdcard/Android/data/$PKG/files/Movies > out/recordings.txt 2>&1
+mkdir -p rec && adb pull /sdcard/Android/data/$PKG/files/Movies rec/ || true
+for f in $(find rec -name '*.mp4'); do ffprobe -v error -show_entries stream=codec_name,width,height -show_entries format=duration $f >> out/recordings.txt 2>&1; done
 for s in home setup studio videos; do
   adb shell am force-stop $PKG
   adb shell am start -n $PKG/.E2eActivity --es screen $s; sleep 5

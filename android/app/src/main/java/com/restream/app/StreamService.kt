@@ -183,6 +183,8 @@ class StreamService : Service(), ConnectChecker {
             })
             a.setMaxBitrate(used.third); adapter = a
         }
+        stage = "GPU setup"
+        startGpu(s)
         wake = (getSystemService(POWER_SERVICE) as PowerManager).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "restream:live").apply { acquire() }
         if (url != null) {
             stage = "connect"
@@ -198,6 +200,21 @@ class StreamService : Service(), ConnectChecker {
         showPanel()
         stage = "running"
         main.post(tick)
+    }
+
+    /**
+     * The library initialises OpenGL on its own thread but only waits briefly for it. On a slow
+     * start it then reads a surface that does not exist yet (NullPointerException in
+     * getSurfaceTexture). So start it here and wait until it is really ready.
+     */
+    private fun startGpu(s: GenericStream) {
+        val gl = s.getGlInterface()
+        gl.start()
+        val deadline = System.currentTimeMillis() + 8000
+        while (!(gl.isRunning && runCatching { gl.surfaceTexture }.isSuccess)) {
+            check(System.currentTimeMillis() < deadline) { "The GPU did not start. Try a lower stream quality." }
+            Thread.sleep(40)
+        }
     }
 
     /** Some phones refuse playback capture; probe it first so it can never break the stream. */
